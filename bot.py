@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -22,6 +22,8 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
+
+import ai_assistant
 
 # ============================================================
 # НАСТРОЙКИ
@@ -380,6 +382,10 @@ def exams_keyboard(selected=None) -> InlineKeyboardMarkup:
             )
         ])
 
+    if ai_assistant.is_enabled():
+        rows.append([
+            InlineKeyboardButton(text="💡 Совет от ИИ", callback_data="ai_hint")
+        ])
     rows.append([
         InlineKeyboardButton(text="✅ Готово", callback_data="exam_done")
     ])
@@ -404,6 +410,10 @@ def careers_keyboard(selected=None) -> InlineKeyboardMarkup:
     rows.append([
         InlineKeyboardButton(text="✏️ Другое", callback_data="career_other")
     ])
+    if ai_assistant.is_enabled():
+        rows.append([
+            InlineKeyboardButton(text="💡 Совет от ИИ", callback_data="ai_hint")
+        ])
     rows.append([
         InlineKeyboardButton(text="✅ Готово", callback_data="career_done")
     ])
@@ -1418,6 +1428,66 @@ async def open_time_selected(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
     await finish_open_day(callback.message, state, callback.from_user)
+
+
+# ============================================================
+# ИИ-ПОМОЩНИК (Claude)
+# ============================================================
+AI_FACTS = (
+    f"Университет: ММУ. Сайт: {UNIVERSITY_URL}\n"
+    f"Адрес: {UNIVERSITY_ADDRESS}\n"
+    f"Менеджер приёмной комиссии: {MANAGER_NAME} ({MANAGER_URL})\n"
+    "Есть дни открытых дверей (ДОД): записаться можно в этом боте через /start.\n"
+    "Направления подготовки и предметы ЕГЭ уточняются на сайте или у менеджера."
+)
+
+AI_FALLBACKS = {
+    "limit": "Вы задали много вопросов за час. Попробуйте позже или напишите менеджеру.",
+    "error": "Не получилось ответить прямо сейчас. Напишите менеджеру — он поможет.",
+}
+
+
+def ai_manager_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=f"💬 Написать менеджеру ({MANAGER_NAME})", url=MANAGER_URL)
+    ]])
+
+
+@dp.callback_query(StateFilter(Form.exams, Form.career), F.data == "ai_hint")
+async def ai_hint(callback: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    # В запрос идут только выбранные предметы и сферы, без ФИО и телефонов.
+    context = (
+        f"формат обучения: {data.get('class_number') or 'не указан'}; "
+        f"выбранные предметы ЕГЭ: {', '.join(data.get('exams', [])) or 'нет'}; "
+        f"выбранные сферы карьеры: {', '.join(data.get('career', [])) or 'нет'}"
+    )
+    await callback.answer("Думаю…")
+    text, reason = await ai_assistant.ask(
+        callback.from_user.id,
+        "Дай короткий совет, как выбрать предметы ЕГЭ и направление, "
+        "исходя из выбранного. Подскажи, что стоит уточнить у менеджера.",
+        AI_FACTS,
+        context,
+    )
+    await callback.message.answer(
+        f"💡 {text}" if text else AI_FALLBACKS.get(reason, AI_FALLBACKS["error"]),
+        reply_markup=ai_manager_keyboard(),
+    )
+
+
+@dp.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+async def ai_question(message: Message, state: FSMContext):
+    # Свободный вопрос вне анкеты. Если ИИ выключен — отвечаем как раньше.
+    if not ai_assistant.is_enabled():
+        await message.answer("Нажмите /start, чтобы пройти анкету.")
+        return
+    await message.bot.send_chat_action(message.chat.id, "typing")
+    text, reason = await ai_assistant.ask(message.from_user.id, message.text, AI_FACTS)
+    await message.answer(
+        text or AI_FALLBACKS.get(reason, AI_FALLBACKS["error"]),
+        reply_markup=ai_manager_keyboard(),
+    )
 
 
 @dp.callback_query()
