@@ -3,7 +3,10 @@ import html
 import json
 import logging
 import os
+import re
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -13,7 +16,9 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     FSInputFile,
@@ -126,6 +131,25 @@ def clean_text_answer(message: Message, max_len: int = 150):
     if not text or text.startswith("/") or len(text) > max_len:
         return None
     return text
+
+
+NAME_RE = re.compile(r"^[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё '’\-]{1,49}$")
+NAME_ERROR = (
+    "Пожалуйста, введите только буквы (без цифр и символов), "
+    "например: Иванов."
+)
+
+
+def clean_name_answer(message: Message):
+    """Фамилия/имя/отчество: только буквы, пробел, дефис, апостроф.
+    Возвращает аккуратно отформатированное значение или None."""
+    value = clean_text_answer(message, 50)
+    if value is None:
+        return None
+    value = " ".join(value.split())
+    if not NAME_RE.match(value):
+        return None
+    return value.title()
 
 
 def manager_contact(data: dict):
@@ -564,15 +588,41 @@ def build_admin_message(data, user, consent_phone: str) -> str:
 # ============================================================
 # ДЕНЬ ОТКРЫТЫХ ДВЕРЕЙ
 # ============================================================
+SLOT_MIN_LEAD = timedelta(minutes=30)  # запись минимум за 30 минут до начала
+
+
+def open_day_hours(day) -> list:
+    """Свободные часовые слоты на дату (по Москве).
+    Пн–Пт 09:00–19:00, Сб 10:00–16:00, Вс — выходной.
+    Для сегодняшнего дня прошедшие слоты не показываются."""
+    if day.weekday() < 5:
+        hours = list(range(9, 19))  # последний старт 18:00
+    elif day.weekday() == 5:
+        hours = list(range(10, 16))  # последний старт 15:00
+    else:
+        return []
+
+    now = datetime.now(MOSCOW_TZ)
+    if day < now.date():
+        return []
+    if day == now.date():
+        earliest = now + SLOT_MIN_LEAD
+        hours = [
+            h for h in hours
+            if datetime(day.year, day.month, day.day, h, tzinfo=MOSCOW_TZ) >= earliest
+        ]
+    return hours
+
+
 def next_open_days(days_ahead: int = 14):
-    """Возвращает ближайшие даты Пн–Сб; воскресенье не показывается."""
+    """Ближайшие даты со свободными слотами; воскресенье и дни без слотов
+    (например, сегодня вечером) не показываются."""
     today = datetime.now(MOSCOW_TZ).date()
     dates = []
 
     for offset in range(days_ahead):
         day = today + timedelta(days=offset)
-        # weekday(): Пн=0 ... Вс=6
-        if day.weekday() != 6:
+        if open_day_hours(day):
             dates.append(day)
 
     return dates
@@ -606,13 +656,7 @@ def open_day_dates_keyboard() -> InlineKeyboardMarkup:
 
 
 def open_day_times_keyboard(selected_date: datetime.date) -> InlineKeyboardMarkup:
-    # Часовые слоты: Пн–Пт 09:00–19:00, Сб 10:00–16:00.
-    if selected_date.weekday() < 5:
-        hours = range(9, 19)  # последний старт 18:00, окончание в 19:00
-    elif selected_date.weekday() == 5:
-        hours = range(10, 16)  # последний старт 15:00, окончание в 16:00
-    else:
-        hours = []
+    hours = open_day_hours(selected_date)
 
     rows = []
     for hour in hours:
@@ -858,6 +902,40 @@ async def start(message: Message, state: FSMContext):
     await state.set_state(Form.contact)
 
 
+BOT_COMMANDS = [
+    BotCommand(command="start", description="Пройти анкету"),
+    BotCommand(command="menu", description="Сайт, адрес и связь с менеджером"),
+    BotCommand(command="cancel", description="Отменить заполнение"),
+]
+
+
+def menu_keyboard(data=None) -> InlineKeyboardMarkup:
+    manager_name, manager_url = manager_contact(data or {})
+    map_url = (
+        "https://yandex.ru/maps/?text="
+        + urllib.parse.quote(f"Москва, {UNIVERSITY_ADDRESS}")
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🌐 Сайт ММУ", url=UNIVERSITY_URL)],
+        [InlineKeyboardButton(text="📍 Как добраться", url=map_url)],
+        [InlineKeyboardButton(text=f"💬 Написать менеджеру ({manager_name})", url=manager_url)],
+    ])
+
+
+@dp.message(Command("menu", "help"))
+async def menu_command(message: Message, state: FSMContext):
+    # Не сбрасываем состояние: можно заглянуть в меню посреди анкеты.
+    data = await state.get_data()
+    await message.answer(
+        "📋 <b>Меню</b>\n\n"
+        f"🏛 {esc(UNIVERSITY_ADDRESS)}\n\n"
+        "/start — пройти анкету и записаться на День открытых дверей\n"
+        "/cancel — отменить заполнение",
+        parse_mode="HTML",
+        reply_markup=menu_keyboard(data),
+    )
+
+
 @dp.message(Command("cancel"))
 async def cancel_command(message: Message, state: FSMContext):
     await state.clear()
@@ -1015,9 +1093,9 @@ async def class_back(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(Form.surname)
 async def surname(message: Message, state: FSMContext):
-    value = clean_text_answer(message)
+    value = clean_name_answer(message)
     if value is None:
-        await message.answer(TEXT_ANSWER_ERROR)
+        await message.answer(NAME_ERROR)
         return
     await state.update_data(surname=value)
     await ask_name(message, state)
@@ -1025,9 +1103,9 @@ async def surname(message: Message, state: FSMContext):
 
 @dp.message(Form.name)
 async def name(message: Message, state: FSMContext):
-    value = clean_text_answer(message)
+    value = clean_name_answer(message)
     if value is None:
-        await message.answer(TEXT_ANSWER_ERROR)
+        await message.answer(NAME_ERROR)
         return
     await state.update_data(name=value)
     await ask_patronymic(message, state)
@@ -1035,9 +1113,9 @@ async def name(message: Message, state: FSMContext):
 
 @dp.message(Form.patronymic)
 async def patronymic(message: Message, state: FSMContext):
-    value = clean_text_answer(message)
+    value = clean_name_answer(message)
     if value is None:
-        await message.answer(TEXT_ANSWER_ERROR)
+        await message.answer(NAME_ERROR)
         return
     await state.update_data(patronymic=value)
     await ask_student_phone(message, state)
@@ -1377,9 +1455,11 @@ async def open_date_selected(callback: CallbackQuery, state: FSMContext):
         return
 
     # Дополнительная защита от воскресенья и прошедших дат.
-    today = datetime.now(MOSCOW_TZ).date()
-    if selected_date < today or selected_date.weekday() == 6:
-        await callback.answer("Эта дата недоступна.", show_alert=True)
+    if not open_day_hours(selected_date):
+        await callback.answer(
+            "На эту дату свободного времени не осталось. Выберите другую.",
+            show_alert=True,
+        )
         return
 
     await state.update_data(open_day_date=selected_date.isoformat())
@@ -1414,10 +1494,87 @@ async def open_time_back(callback: CallbackQuery, state: FSMContext):
 @dp.callback_query(Form.open_day_time, F.data.startswith("open_time:"))
 async def open_time_selected(callback: CallbackQuery, state: FSMContext):
     time_value = callback.data.split(":", 1)[1]
+
+    # Пока пользователь выбирал, слот мог стать прошедшим.
+    data = await state.get_data()
+    try:
+        chosen_day = datetime.fromisoformat(data.get("open_day_date", "")).date()
+        chosen_hour = int(time_value.split(":", 1)[0])
+    except (ValueError, TypeError):
+        await callback.answer("Некорректное время.", show_alert=True)
+        return
+    if chosen_hour not in open_day_hours(chosen_day):
+        await callback.answer(
+            "Это время уже недоступно. Выберите другое.",
+            show_alert=True,
+        )
+        await callback.message.edit_reply_markup(
+            reply_markup=open_day_times_keyboard(chosen_day)
+        )
+        return
+
     await state.update_data(open_day_time=time_value)
     await callback.answer()
 
     await finish_open_day(callback.message, state, callback.from_user)
+
+
+@dp.message()
+async def fallback_message(message: Message, state: FSMContext):
+    # Всё, что не подошло ни под один шаг анкеты (последний message-обработчик).
+    if await state.get_state() is None:
+        data = await state.get_data()
+        await message.answer(
+            "Нажмите /start, чтобы пройти анкету и записаться на День открытых дверей, "
+            "или напишите менеджеру.",
+            reply_markup=menu_keyboard(data),
+        )
+    else:
+        await message.answer(
+            "Пожалуйста, выберите вариант кнопкой в сообщении выше. "
+            "Чтобы начать заново — /start, чтобы отменить — /cancel."
+        )
+
+
+_last_admin_error_alert = 0.0
+
+
+@dp.error()
+async def on_error(event: ErrorEvent):
+    global _last_admin_error_alert
+    logging.error("Необработанная ошибка в обработчике", exc_info=event.exception)
+
+    # Пользователю — понятный ответ вместо «зависшей» кнопки.
+    try:
+        update = event.update
+        if update.callback_query:
+            await update.callback_query.answer(
+                "Что-то пошло не так. Нажмите /start и попробуйте ещё раз.",
+                show_alert=True,
+            )
+        elif update.message:
+            await update.message.answer(
+                "Что-то пошло не так. Нажмите /start и попробуйте ещё раз."
+            )
+    except Exception:
+        logging.exception("Не удалось сообщить пользователю об ошибке.")
+
+    # Администратору — не чаще раза в минуту, чтобы не засыпать при сбое.
+    now = time.monotonic()
+    if now - _last_admin_error_alert > 60:
+        _last_admin_error_alert = now
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                "⚠️ <b>Ошибка в боте</b>\n"
+                f"<code>{esc(type(event.exception).__name__)}: "
+                f"{esc(str(event.exception)[:300])}</code>\n"
+                "Подробности — в логах Deployka.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            logging.exception("Не удалось уведомить администратора об ошибке.")
+    return True
 
 
 @dp.callback_query()
@@ -1434,6 +1591,10 @@ async def main():
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",
     )
+    try:
+        await bot.set_my_commands(BOT_COMMANDS)
+    except Exception:
+        logging.exception("Не удалось установить меню команд.")
     print("Telegram questionnaire bot is running")
     await dp.start_polling(bot)
 
