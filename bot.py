@@ -740,6 +740,7 @@ async def finish_open_day(message: Message, state: FSMContext, user=None):
             x for x in [user.first_name, user.last_name] if x
         ) or "не указано"
 
+        STATS["bookings"] += 1
         try:
             await bot.send_message(
                 ADMIN_ID,
@@ -856,21 +857,26 @@ async def start(message: Message, state: FSMContext):
     # Сразу уведомляем администратора о запуске бота.
     # Номер телефона без отдельной отправки контакта не доступен.
     user = message.from_user
-    try:
-        await bot.send_message(
-            ADMIN_ID,
-            (
-                "🟢 <b>Пользователь нажал /start</b>\n\n"
-                f"👤 Имя: {esc(user.first_name or '')} {esc(user.last_name or '')}\n"
-                f"💬 Telegram: {esc('@' + user.username if user.username else 'не указан')}\n"
-                f"🆔 Telegram ID: {user.id}\n"
-                f"📍 Источник: {esc(source)}\n"
-                "📱 Телефон: пока не предоставлен"
-            ),
-            parse_mode="HTML",
-        )
-    except Exception:
-        logging.exception("Не удалось отправить уведомление о /start администратору.")
+    STATS["starts"] += 1
+    now_ts = time.monotonic()
+    last_notify = _last_start_notify.get(user.id)
+    if last_notify is None or now_ts - last_notify >= START_NOTIFY_INTERVAL:
+        _last_start_notify[user.id] = now_ts
+        try:
+            await bot.send_message(
+                ADMIN_ID,
+                (
+                    "🟢 <b>Пользователь нажал /start</b>\n\n"
+                    f"👤 Имя: {esc(user.first_name or '')} {esc(user.last_name or '')}\n"
+                    f"💬 Telegram: {esc('@' + user.username if user.username else 'не указан')}\n"
+                    f"🆔 Telegram ID: {user.id}\n"
+                    f"📍 Источник: {esc(source)}\n"
+                    "📱 Телефон: пока не предоставлен"
+                ),
+                parse_mode="HTML",
+            )
+        except Exception:
+            logging.exception("Не удалось отправить уведомление о /start администратору.")
 
     opening_text = (
         "🎓 <b>Добро пожаловать!</b>\n\n"
@@ -905,8 +911,22 @@ async def start(message: Message, state: FSMContext):
 BOT_COMMANDS = [
     BotCommand(command="start", description="Пройти анкету"),
     BotCommand(command="menu", description="Сайт, адрес и связь с менеджером"),
+    BotCommand(command="privacy", description="Мои данные и их удаление"),
     BotCommand(command="cancel", description="Отменить заполнение"),
 ]
+
+# Счётчики с момента запуска (хранятся в памяти, при перезапуске обнуляются).
+STATS = {
+    "since": datetime.now(MOSCOW_TZ),
+    "starts": 0,
+    "forms": 0,
+    "bookings": 0,
+    "errors": 0,
+}
+
+# Не чаще раза в 10 минут уведомляем администратора о повторном /start одного человека.
+START_NOTIFY_INTERVAL = 600
+_last_start_notify: dict = {}
 
 
 def menu_keyboard(data=None) -> InlineKeyboardMarkup:
@@ -933,6 +953,68 @@ async def menu_command(message: Message, state: FSMContext):
         "/cancel — отменить заполнение",
         parse_mode="HTML",
         reply_markup=menu_keyboard(data),
+    )
+
+
+@dp.message(Command("privacy"))
+async def privacy_command(message: Message):
+    await message.answer(
+        "🔐 <b>Ваши данные</b>\n\n"
+        "Мы храним то, что вы указали в анкете: номер телефона, ФИО, учебное "
+        "заведение, выбранные предметы и сферы, запись на День открытых дверей. "
+        "Данные нужны только для связи с вами по поступлению.\n\n"
+        "Вы можете в любой момент попросить удалить их — нажмите кнопку ниже, "
+        "и менеджер свяжется с вами.",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="🗑 Попросить удалить мои данные",
+                callback_data="privacy_delete",
+            )
+        ]]),
+    )
+
+
+@dp.callback_query(F.data == "privacy_delete")
+async def privacy_delete(callback: CallbackQuery):
+    user = callback.from_user
+    username = f"@{user.username}" if user.username else "не указан"
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            "🗑 <b>ЗАПРОС НА УДАЛЕНИЕ ДАННЫХ</b>\n\n"
+            f"👤 {esc(user.first_name or '')} {esc(user.last_name or '')}\n"
+            f"💬 {esc(username)}\n"
+            f"🆔 Telegram ID: {user.id}\n\n"
+            "Удалите строки этого человека в Google Таблице и свяжитесь с ним.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logging.exception("Не удалось передать запрос на удаление данных.")
+        await callback.answer(
+            "Не получилось отправить запрос. Напишите менеджеру через /menu.",
+            show_alert=True,
+        )
+        return
+    await callback.answer()
+    await callback.message.edit_text(
+        "✅ Запрос отправлен. Менеджер удалит ваши данные и свяжется с вами."
+    )
+
+
+@dp.message(Command("stats", "status"), F.from_user.id == ADMIN_ID)
+async def admin_status(message: Message):
+    since = STATS["since"].strftime("%d.%m.%Y %H:%M")
+    await message.answer(
+        "📊 <b>Статус бота</b>\n\n"
+        f"🕒 Работает с: {since} (МСК)\n"
+        f"▶️ Нажали /start: {STATS['starts']}\n"
+        f"📋 Анкет отправлено: {STATS['forms']}\n"
+        f"🚪 Записей на ДОД: {STATS['bookings']}\n"
+        f"⚠️ Ошибок: {STATS['errors']}\n\n"
+        f"📄 Google Таблицы: {'подключены' if GOOGLE_SCRIPT_URL and GOOGLE_SHEET_SECRET else 'НЕ настроены'}\n\n"
+        "<i>Счётчики обнуляются при перезапуске бота.</i>",
+        parse_mode="HTML",
     )
 
 
@@ -1337,6 +1419,13 @@ async def edit_career(callback: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(Form.summary, F.data == "submit_form")
 async def submit_form(callback: CallbackQuery, state: FSMContext):
+    # Защита от двойного нажатия. aiogram определяет состояние ДО блокировки
+    # пользователя, поэтому два быстрых клика проходят фильтр оба. Перепроверяем
+    # состояние уже внутри обработчика и выходим из него сразу, данные остаются.
+    if await state.get_state() != Form.summary.state:
+        await callback.answer()
+        return
+    await state.set_state(None)
     data = await state.get_data()
     user = callback.from_user
     consent_phone = data.get("consent_phone") or data.get("student_phone") or "не указан"
@@ -1356,6 +1445,7 @@ async def submit_form(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         return
 
+    STATS["forms"] += 1
     await callback.answer("Анкета отправлена!")
     form_result = await sync_form_to_google(data, user)
     await notify_manager(
@@ -1495,6 +1585,11 @@ async def open_time_back(callback: CallbackQuery, state: FSMContext):
 async def open_time_selected(callback: CallbackQuery, state: FSMContext):
     time_value = callback.data.split(":", 1)[1]
 
+    # Защита от двойного клика (см. submit_form): состояние перепроверяем здесь.
+    if await state.get_state() != Form.open_day_time.state:
+        await callback.answer()
+        return
+
     # Пока пользователь выбирал, слот мог стать прошедшим.
     data = await state.get_data()
     try:
@@ -1514,6 +1609,9 @@ async def open_time_selected(callback: CallbackQuery, state: FSMContext):
         return
 
     await state.update_data(open_day_time=time_value)
+    # Защита от двойного нажатия: повторный клик попадёт в «неактивную кнопку»,
+    # а не создаст вторую запись. Данные состояния сохраняются.
+    await state.set_state(None)
     await callback.answer()
 
     await finish_open_day(callback.message, state, callback.from_user)
@@ -1542,6 +1640,7 @@ _last_admin_error_alert = 0.0
 @dp.error()
 async def on_error(event: ErrorEvent):
     global _last_admin_error_alert
+    STATS["errors"] += 1
     logging.error("Необработанная ошибка в обработчике", exc_info=event.exception)
 
     # Пользователю — понятный ответ вместо «зависшей» кнопки.
